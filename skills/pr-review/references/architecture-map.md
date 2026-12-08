@@ -7,6 +7,7 @@ Ground-truth reference for verifying package placement, architectural layer boun
    - [1.1 Layered Architecture & Runtime Data Flow](#11-layered-architecture--runtime-data-flow)
    - [1.2 Enforced NX & ESLint Dependency Boundaries](#12-enforced-nx--eslint-dependency-boundaries)
    - [1.3 Origin Isolation, Deployment & Personal WP Boundaries](#13-origin-isolation-deployment--personal-wp-boundaries)
+   - [1.4 SQLite & Database Data / Locking Flow](#14-sqlite--database-data--locking-flow)
 2. [Package Ownership Catalog](#2-package-ownership-catalog)
    - [2.1 PHP-WASM Layer (`packages/php-wasm/*`)](#21-php-wasm-layer-packagesphp-wasm)
    - [2.2 Playground Layer (`packages/playground/*`)](#22-playground-layer-packagesplayground)
@@ -273,6 +274,77 @@ flowchart TB
 
 ---
 
+### 1.4 SQLite & Database Data / Locking Flow
+
+End-to-end boundary across WordPress PHP userland, Playground's preload/packaging layer, upstream `WordPress/sqlite-database-integration`, `libsqlite3` in PHP-WASM, Node multi-worker file locking, and browser OPFS/sync persistence (see `references/sqlite-and-database-guide.md` for deep review checks):
+
+```mermaid
+flowchart TD
+    subgraph WP_APP["WordPress & Admin Tools (PHP Userland)"]
+        WPDB["WordPress $wpdb & Plugins\n(MySQL dialect queries)"]
+        DBTOOLS["DB Admin Tools\n- @wp-playground/tools: phpMyAdmin DbiMysqli.php\n- website: Adminer MySQL-on-SQLite driver\n- blueprints: runSql / resetData steps"]
+        WPENV["/internal/shared/wp-env.php\n(written at shutdown by save-wp-env.php:\ntype, DB_PATH/FQDB, driver_path)"]
+        DBTOOLS -. "reads DB path & driver_path" .-> WPENV
+    end
+
+    subgraph PRELOAD["Boot & Preload Layer (@wp-playground/wordpress)"]
+        BOOT["bootRequestHandler() + bootWordPress()\n- Defines WP_SQLITE_AST_DRIVER=true\n- Defaults SQLITE_JOURNAL_MODE='DELETE'\n- Defines DB_PATH / legacy DB_DIR & DB_FILE\n- Checks assertDatabasePrerequisites()"]
+        LAZY["/internal/shared/preload/0-sqlite.php\n(Playground_SQLite_Integration_Loader)\n- Lazy $wpdb proxy: avoids wp-content/db.php\n- Aborts if user-supplied wp-content/db.php exists\n- Legacy PHP 5.2: writes @playground-managed db.php\n  + mysql_* shims + relaxed SQL modes"]
+        BOOT --> LAZY
+    end
+
+    subgraph UPSTREAM["Upstream SQLite Driver (WordPress/sqlite-database-integration)"]
+        BUNDLE["Pre-packaged ZIPs in wordpress-builds\n- trunk (default) | v2.1.16 | v3.0.0-rc.3-php52\n- Extracted to /internal/shared/sqlite-database-integration"]
+        AST["WP_SQLite_DB + WP_SQLite_Driver (AST)\n- MySQL-to-SQLite query AST translation\n- information_schema & MySQL function emulation\n- SQL mode & charset/collation handling"]
+        BUNDLE --> AST
+    end
+
+    subgraph PHP_WASM["PHP-WASM & SQLite C Layer (php-wasm/compile -> web/node-builds)"]
+        PDO["PHP ext/pdo_sqlite & ext/sqlite3\n(--with-sqlite3 --enable-pdo --with-pdo-sqlite)"]
+        LIBSQLITE["Static libsqlite3.a (SQLite 3.51.0)\n- FTS5, COLUMN_METADATA, USE_URI\n- Asyncify & JSPI variants\n- Asyncify whitelist covers sqlite3OsLock/Step"]
+        PDO --> LIBSQLITE
+    end
+
+    subgraph VFS_LOCK["Emscripten VFS, Syscall Interception & File Locking"]
+        direction LR
+        subgraph NODE_PATH["Node.js & Multi-Worker CLI (@php-wasm/node + @wp-playground/cli)"]
+            EMLIB["phpwasm-emscripten-library-file-locking-for-node.js\n(intercepts __syscall_fcntl64, js_flock, fd_close)"]
+            USERSPACE["wasm-user-space.ts\n(locks NODEFS paths only; MEMFS returns unlocked)"]
+            COMP_LOCK["createFileLockManager()"]
+            NATIVE["Native Path (default when addon loads)\nFileLockManagerComposite:\n- Outer: FileLockManagerForPosix / ForWindows\n  via optional fs-ext-extra-prebuilt\n- Inner: shared FileLockManagerInMemory\n  (parent CLI thread via comlink-sync)"]
+            FALLBACK["JS Fallback (addon missing / ERR_DLOPEN_FAILED)\n- Shared FileLockManagerInMemory keyed by inode:dev:ino\n- Atomics.wait() poll in requesting worker\n- Single-CLI workers only (not cross-OS-process)"]
+            NODEFS["Host Disk via NODEFS\n(wp-content/database/.ht.sqlite\nowner-only dir permissions)"]
+            EMLIB --> USERSPACE --> COMP_LOCK
+            COMP_LOCK --> NATIVE --> NODEFS
+            COMP_LOCK --> FALLBACK --> NODEFS
+        end
+
+        subgraph BROWSER_PATH["Browser Runtime (@php-wasm/web + @wp-playground/remote)"]
+            MEMFS["Emscripten MEMFS\n(single Dedicated Worker or Personal WP SharedWorker)\n- wp-content/database/.ht.sqlite (DELETE journal)"]
+            MIGRATE["blueprints-worker.ts: migrateSiteUrl()\n- Checks /wordpress/.playground-site-url\n- Runs replaceSiteUrl() + flushOpfs()\n  BEFORE writing completion marker"]
+            FSJ["@php-wasm/fs-journal + @wp-playground/storage\n- Streams VFS mutations to OPFS / IDB\n- Re-attaches journal on PHP runtime rotation"]
+            SYNC["@wp-playground/sync (Experimental)\n- Excludes .ht.sqlite* from raw FS journal\n- Replays logical SQL + sharded playground_sequence\n  via AFTER INSERT triggers"]
+            MEMFS --> MIGRATE --> FSJ
+            MEMFS -. "logical SQL sync" .-> SYNC
+        end
+    end
+
+    WPDB --> LAZY
+    LAZY --> AST
+    DBTOOLS --> AST
+    AST --> PDO
+    LIBSQLITE --> EMLIB
+    LIBSQLITE --> MEMFS
+```
+
+**Core Locking & Lifecycle Invariants:**
+- **Lock outside-in, unlock inside-out (`FileLockManagerComposite`)**: Native OS locks (`fcntl`/`flock`/`LockFileEx`) are acquired *before* the shared in-memory WASM lock manager, rolled back in `finally` on failure, and released *after* the inner lock on unlock/fd-close/process-exit.
+- **Never block the lock-coordinator thread**: In the JS fallback, `Atomics.wait()` runs in the requesting worker thread (never the parent thread hosting `FileLockManagerInMemory`), and blocked shared-to-exclusive upgrades drop the handle's own shared lock to avoid reader-upgrade deadlocks.
+- **Zero `wp-content/db.php` pollution on modern PHP**: SQLite loads via `/internal/shared/preload/0-sqlite.php`, respecting user-supplied `wp-content/db.php`. Only legacy PHP 5.2 writes a `wp-content/db.php`, tagged with `PLAYGROUND_MANAGED_DB_PHP_MARKER` (`@playground-managed`).
+- **Atomic URL migration persistence**: `blueprints-worker.ts` flushes migrated DB/files to OPFS *before* writing `/wordpress/.playground-site-url`, allowing safe retry on interrupted flushes.
+
+---
+
 ## 2. Package Ownership Catalog
 
 ### 2.1 PHP-WASM Layer (`packages/php-wasm/*`)
@@ -358,3 +430,9 @@ Use this matrix during Step 3 to verify file placement, catch subtle boundary le
 | **Monorepo npm dependencies & Vite plugins** | New npm dependencies -> root `package.json`; shared Vite plugins -> `packages/vite-extensions/` | Keep `fs-ext-extra-prebuilt` in `@php-wasm/node`'s `optionalDependencies`; keep `packages/playground/website/src/lib/reprint/release.json` updated via `update-reprint` target. | Adding workspace npm dependencies directly to leaf `package.json` files (unless required by `@nx/dependency-checks` / `optionalDependencies`); hand-editing gitignored Reprint assets. |
 | **Docs, JSDoc & handbook snapshots** | `packages/docs/site/docs/`, `i18n/<locale>/`, `static/img/` | Regenerate & commit `packages/docs/site/static/handbook/`; use raw GitHub trunk URLs for images; run `check-orphan-pages` and `test-plugins`. | Relative `/img/...` links in Markdown (broken by WP.org importer); stale `static/handbook/`; unverified or deprecated API code snippets. |
 | **Meta tooling (ESLint, PR labels, changelog)** | `packages/meta/src/{eslint-plugin-playground-dev,pr-labels,changelog.ts}` | Run `node --test packages/meta/src/pr-labels/*.test.mjs` and `bun test packages/meta/src/changelog.spec.ts`. | Assuming `nx affected --target=test` covers `packages/meta`; placing shorter path prefixes before longer ones in `PACKAGE_RULES`. |
+| **MySQL-to-SQLite SQL translation / driver bug** | **Upstream** `WordPress/sqlite-database-integration` -> then refresh ZIP via `packages/playground/wordpress-builds/build/refresh-sqlite-integration-plugin.js` (`bundle-sqlite-database`) | Re-run `scripts/patch-sqlite-for-php52.mjs` if updating the PHP 5.2 pin; never hand-edit `get-sqlite-driver-module-details.ts`; run `validate-static-documents`. | Patching SQL translation or AST driver queries via ad-hoc string/regex rewrites inside `packages/playground/wordpress` or mu-plugins. |
+| **SQLite boot preload, constants & DB prerequisites** | `packages/playground/wordpress/src/` (`boot.ts`, `index.ts`, SQLite preload loader, `database-prerequisites.ts`, `platform-mu-plugins.ts`); legacy PHP 5.2 shims in `src/legacy-wp/` | Keep `WP_SQLITE_AST_DRIVER=true` and `SQLITE_JOURNAL_MODE='DELETE'` default before first connection; keep `boot.ts` DB-engine agnostic (CLI also runs MySQL); preserve user `wp-content/db.php` guard and PHP 5.2 syntax in `save-wp-env.php`; run `database.spec.ts`. | Writing `wp-content/db.php` on modern PHP; putting SQLite plugin files in `/wordpress/wp-content/` instead of `/internal/shared/`; dropping `@playground-managed` marker on legacy `db.php`. |
+| **SQLite inspection helpers & phpMyAdmin/Adminer** | Shared DB helpers & phpMyAdmin contract -> `packages/playground/tools/src/` (`get-sqlite-database-path.ts`, `get-sqlite-database-size.ts`, `phpmyadmin/`); Website Database Panel & Adminer UI -> `packages/playground/website/src/components/site-manager/site-database-panel/` | Read DB path/driver from `/internal/shared/wp-env.php`; stat sizes inside PHP without copying DB bytes to JS; keep `/tools/phpmyadmin` outside `/wordpress` (served via `pathAlias`). | Hardcoding `/wordpress/wp-content/database/.ht.sqlite` in UI/tools; reading the full SQLite file into JS just to check size; installing phpMyAdmin inside `/wordpress` where it pollutes host mounts/exports. |
+| **SQLite C/WASM compilation (`libsqlite3`)** | `packages/php-wasm/compile/libsqlite3/Dockerfile` + `packages/php-wasm/compile/php/Dockerfile` + `phpwasm-emscripten-library-file-locking-for-node.js` | Rebuild both Asyncify and JSPI binaries; keep Asyncify whitelist updated for `sqlite3OsLock`/`Step`/PDO hooks; run `php-sqlite3.spec.ts` (including async PHP callbacks). | Upgrading SQLite or flags in Dockerfile without rebuilding both Asyncify & JSPI outputs or testing custom async SQLite functions. |
+| **Multi-worker SQLite file locking (Node/CLI)** | Interfaces & composite/in-memory managers -> `packages/php-wasm/universal/src/lib/file-lock-manager*.ts`; OS/fallback/VFS hooks -> `packages/php-wasm/node/src/lib/` (`create-file-lock-manager.ts`, `load-fs-ext.ts`, `wasm-user-space.ts`); CLI worker wiring -> `packages/playground/cli/src/run-cli.ts` | Keep `fs-ext-extra-prebuilt` in `optionalDependencies` + lazy `loadFsExt()`; preserve outside-in lock / inside-out unlock order; test with native addon present AND absent (`file-lock-manager-fallback.spec.ts`, `php-file-locking.spec.ts`). | Moving `fs-ext-extra-prebuilt` to `dependencies`; calling `Atomics.wait()` on the coordinator thread; keying fallback locks by path instead of `inode:dev:ino`; skipping lock cleanup on fd-close/exit. |
+| **SQLite persistence, URL migration & sync** | OPFS/IDB backends -> `packages/playground/storage/`; `.playground-site-url` DB migration -> `packages/playground/remote/src/lib/blueprints-worker.ts`; logical SQL sync -> `packages/playground/sync/src/` | Always `flushOpfs()` migrated DB files *before* writing `.playground-site-url`; exclude `.ht.sqlite*` from raw FS journaling in `sync/src/fs.ts`; re-attach FS journal on PHP rotation. | Writing `.playground-site-url` before flushing OPFS; syncing raw `.ht.sqlite` bytes across peers; losing FS journal attachment after PHP runtime rotation. |
